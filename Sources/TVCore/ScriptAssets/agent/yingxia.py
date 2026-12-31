@@ -3,7 +3,7 @@
   python3 yingxia.py                             the tools and what they take
   python3 yingxia.py call TOOL ['{json}'|@file]  runs one and prints its answer
   python3 yingxia.py stdio                       an MCP server on standard input and output, for MCP clients"""
-import hashlib, hmac, http.client, json, os, plistlib, socket, ssl, struct, sys, threading, urllib.parse
+import base64, hashlib, hmac, http.client, json, os, plistlib, socket, ssl, struct, sys, threading, urllib.parse
 KEY, HOSTS = os.environ.get("YINGXIA_KEY", "{{key}}"), os.environ.get("YINGXIA_HOSTS", "{{hosts}}").split()
 CABLE, PORT = os.environ.get("YINGXIA_CABLE", "{{cable}}") == "yes", int(os.environ.get("YINGXIA_PORT", "8795"))
 LAST = [""]
@@ -31,8 +31,48 @@ def wired():
             if ask(s, MessageType="Connect", DeviceID=phone["DeviceID"], PortNumber=socket.htons(PORT)).get("Number") == 0: return s
             s.close()
     except (OSError, AttributeError): pass
+def proxy_for(host):
+    raw = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY") or ""
+    if not raw: return None
+    p = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+    if not p.hostname or p.scheme not in ("http", "https"): return None
+    for item in (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").split(","):
+        item = item.strip().lstrip(".")
+        if item and (host == item or host.endswith("." + item)): return None
+    return p
+
+class Buffered:  # lets a CONNECT reply hand back any bytes that arrived with its headers
+    def __init__(self, sock, head): self.sock, self.head = sock, head
+    def recv(self, n):
+        if self.head:
+            out, self.head = self.head[:n], self.head[n:]
+            return out
+        return self.sock.recv(n)
+    def __getattr__(self, name): return getattr(self.sock, name)
+
+def tunnel(host, port, proxy):  # ask the proxy for a raw TCP channel to the app's relay
+    secure = proxy.scheme == "https"
+    s = socket.create_connection((proxy.hostname, proxy.port or (443 if secure else 80)), 10)
+    if secure: s = ssl.create_default_context().wrap_socket(s, server_hostname=proxy.hostname)
+    auth = ""
+    if proxy.username:
+        cred = "%s:%s" % (urllib.parse.unquote(proxy.username), urllib.parse.unquote(proxy.password or ""))
+        auth = "Proxy-Authorization: Basic " + base64.b64encode(cred.encode()).decode() + "\r\n"
+    s.sendall(("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n%s\r\n" % (host, port, host, port, auth)).encode())
+    reply = b""
+    while b"\r\n\r\n" not in reply:
+        more = s.recv(4096)
+        if not more: raise OSError("proxy closed the tunnel")
+        reply += more
+    head, _, extra = reply.partition(b"\r\n\r\n")
+    first = head.decode("iso-8859-1", "replace").splitlines()[0]
+    if " 200 " not in first and not first.endswith(" 200"): raise OSError("proxy refused the tunnel: " + first)
+    return (Buffered(s, extra) if extra else s)
+
 def far(url):  # through Cloudflare or Yingxia's server, which passes messages on to the app
-    link = urllib.parse.urlsplit(url); secure = link.scheme == "https"; s = socket.create_connection((link.hostname, link.port or (443 if secure else 80)), 10)
+    link = urllib.parse.urlsplit(url); secure = link.scheme == "https"; port = link.port or (443 if secure else 80)
+    proxy = proxy_for(link.hostname)
+    s = tunnel(link.hostname, port, proxy) if proxy else socket.create_connection((link.hostname, port), 10)
     return ssl.create_default_context().wrap_socket(s, server_hostname=link.hostname) if secure else s
 def doors():  # the ways to the app, the last one that worked first: how to open it, its name and the path there
     near, away = [h for h in HOSTS if "://" not in h], [h for h in HOSTS if "://" in h]; wait = 2 if away else 4
@@ -59,7 +99,7 @@ def send(body, headers={}):  # the key is never sent: it signs a word from the a
     link, path, word = enter()
     try:
         total = hashlib.sha256(body).hexdigest()
-        link.request("POST", path, body, dict(headers, **{"User-Agent": "yingxia-agent", "Authorization": "Signed %s.%s.%s" % (word, total, mark("ask %s %s" % (word, total))), "Content-Type": "application/json", "Connection": "close"}))
+        link.request("POST", path, body, dict(headers, **{"User-Agent": "yingxia-agent", "Authorization": "Signed %s.%s.%s" % (word, total, mark("ask %s %s" % (word, total))), "Content-Type": "application/json"}))
         reply = link.getresponse(); back = reply.read()
     except (OSError, http.client.HTTPException): raise Trouble("The connection was lost. Yingxia has to stay open. Check with app_state how things stand before trying again.")
     finally: link.close()
